@@ -21,8 +21,10 @@ local BLOOD_RADIUS     = 35     -- a living Globin this close to a new blood eff
 local DEATH_RADIUS     = 80     -- blood this close to where a Globin collapsed/died is tinted...
 local DEATH_WINDOW     = 5      -- ...for this many frames afterwards, even though the Globin entity is gone
 local GOLD_TINT        = Color(1.0, 0.85, 0.15, 1.0, 0.35, 0.25, 0.0)
+-- The vanilla blood sheet is dark red, so a multiplicative tint keeps red dominant. Floor splats/drops and
+-- SplatColor therefore use a LOW multiplier + HIGH colour offset to render bright gold.
+local GOLD_SPLAT       = Color(0.15, 0.15, 0.0, 1.0, 0.95, 0.78, 0.08)
 local SET_SPLAT_COLOR  = true   -- set npc.SplatColor so the Globin's own blood/decals are gold
-local REMOVE_WALK_DECALS = true -- fallback: delete red floor splats/drops left while walking (set false if SplatColor already fixed it)
 local HIT_SPARKS       = 2
 local DEATH_SPARKS     = 10
 local CLINK_VOLUME     = 0.5
@@ -99,7 +101,7 @@ end
 -- Gold blood colour straight on the NPC (guarded: the field might be read-only/missing in some builds).
 local function setSplat(npc)
 	if not SET_SPLAT_COLOR then return end
-	pcall(function() npc.SplatColor = GOLD_TINT end)
+	pcall(function() npc.SplatColor = GOLD_SPLAT end)
 end
 
 mod:AddCallback(ModCallbacks.MC_POST_NPC_INIT, function(_, npc)
@@ -145,9 +147,17 @@ local function resetDeath() lastDeathFrame = -1000 end
 mod:AddCallback(ModCallbacks.MC_POST_NEW_ROOM, resetDeath)
 mod:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, resetDeath)
 
+-- Floor decals (splats / drops / creep) need the offset-heavy gold; particles and explosions keep the plain tint.
+local DECAL = {}
+for _, name in ipairs({ "BLOOD_SPLAT", "BLOOD_DROP", "CREEP_RED" }) do
+	local v = EffectVariant[name]
+	if type(v) == "number" then DECAL[v] = true end
+end
+
 local function tint(effect)
-	effect:GetSprite().Color = GOLD_TINT
-	effect:SetColor(GOLD_TINT, 300, 99, false, false)   -- tint layer too, in case the sprite colour is reset
+	local c = DECAL[effect.Variant] and GOLD_SPLAT or GOLD_TINT
+	effect:GetSprite().Color = c
+	effect:SetColor(c, 300, 99, false, false)   -- tint layer too, in case the sprite colour is reset
 end
 
 local function nearDeath(pos)
@@ -166,50 +176,16 @@ local function fromGlobin(effect)
 	return false
 end
 
--- Where / when a Globin was last hit (visual bookkeeping): hit splashes stay gold instead of being removed.
-local lastHitPos, lastHitFrame = Vector(0, 0), -1000
-local function recordHit(npc)
-	lastHitPos = Vector(npc.Position.X, npc.Position.Y)
-	lastHitFrame = Game():GetFrameCount()
-end
-local function nearHit(pos)
-	return Game():GetFrameCount() - lastHitFrame <= 3 and (pos - lastHitPos):Length() <= 60
-end
-
-local FLOOR_DECAL = {}
-for _, name in ipairs({ "BLOOD_SPLAT", "BLOOD_DROP" }) do
-	local v = EffectVariant[name]
-	if type(v) == "number" then FLOOR_DECAL[v] = true end
-end
-
-local function nearActiveGlobin(effect)
-	if effect.SpawnerType == EntityType.ENTITY_GLOBIN and effect.SpawnerVariant <= 1 then return true end
-	for _, e in ipairs(Isaac.FindInRadius(effect.Position, BLOOD_RADIUS, EntityPartition.ENEMY)) do
-		local npc = e:ToNPC()
-		if npc and isKey(npc) and isActive(npc) then return true end
-	end
-	return false
-end
-
 -- Frame 0: tint before the engine can bake anything into the room backdrop.
 mod:AddCallback(ModCallbacks.MC_POST_EFFECT_INIT, function(_, effect)
-	if not RECOLOR_BLOOD or not BLOOD[effect.Variant] then return end
+	if RECOLOR_BLOOD and BLOOD[effect.Variant] and fromGlobin(effect) then tint(effect) end
+end)
 
-	-- Fallback: floor splats/drops dripped by a walking Globin (not hits, not the death burst) are removed.
-	if REMOVE_WALK_DECALS and FLOOR_DECAL[effect.Variant]
-		and not nearDeath(effect.Position) and not nearHit(effect.Position)
-		and nearActiveGlobin(effect) then
-		effect.Visible = false
-		if SPAWN_SPARKS and type(SPARK_VARIANT) == "number" then
-			local h = hash(effect.InitSeed, effect.FrameCount + 1)
-			local vel = Vector.FromAngle((h % 3600) / 10) * 0.8   -- tiny deterministic gold glint instead
-			Game():Spawn(EntityType.ENTITY_EFFECT, SPARK_VARIANT, effect.Position, vel, nil, 0, h + 1)
-		end
-		effect:Remove()
-		return
+-- Frames 0-2: re-apply, in case the effect's own update resets its colour.
+mod:AddCallback(ModCallbacks.MC_POST_EFFECT_UPDATE, function(_, effect)
+	if RECOLOR_BLOOD and effect.FrameCount <= 2 and BLOOD[effect.Variant] and fromGlobin(effect) then
+		tint(effect)
 	end
-
-	if fromGlobin(effect) then tint(effect) end
 end)
 
 -- Blood that spawned before the death was recorded (same frame) or shortly after.
@@ -255,7 +231,6 @@ end
 mod:AddCallback(ModCallbacks.MC_ENTITY_TAKE_DMG, function(_, entity, amount)
 	local npc = entity:ToNPC()
 	if not npc or not isKey(npc) then return nil end
-	recordHit(npc)
 	spawnSparks(npc, HIT_SPARKS, 2)
 	if npc.HitPoints - amount <= 0 then              -- collapse / death hit
 		recordDeath(npc)
