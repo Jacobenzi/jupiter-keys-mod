@@ -11,14 +11,28 @@ local MAX_INTERVAL = 300
 local MUTE_VANILLA = true
 local HOVER_HEIGHT = 10
 local HOVER_BOB    = 2.5
--- Vanilla sounds silenced while any Globin / Gazing Globin exists in the room (any state).
 local VANILLA_MUTE_NAMES = { "SOUND_ZOMBIE_WALKER_KID" }
+
+-- Gold effects
+local RECOLOR_BLOOD    = true   -- tint Globin blood particles / splats gold (sprite colour only)
+local SPAWN_SPARKS     = true   -- extra gold sparkles on hit / death (spawns effect entities, see notes)
+local REPLACE_GORE_SOUND = true -- mute SOUND_SPLATTER briefly when a Globin collapses/dies + metallic clink
+local BLOOD_RADIUS     = 35     -- a Globin this close to a new blood effect counts as its source
+local GOLD_TINT        = Color(1.0, 0.85, 0.15, 1.0, 0.35, 0.25, 0.0)
+local HIT_SPARKS       = 2
+local DEATH_SPARKS     = 10
+local CLINK_VOLUME     = 0.5
 -------------------------------------------
 
 --[[
-Purely cosmetic / audio mod. This script never touches npc.Position, Velocity, GridCollisionClass
-or AI state. Timing is a pure function of npc.FrameCount and npc.InitSeed (no math.random,
-no GetData), so it is rollback-safe. Levitation is sprite frame + sprite offset only.
+Rollback / multiplayer notes
+* No math.random, no GetDropRNG, no GetData. Timing and "random" values are pure functions of
+  npc.InitSeed / npc.FrameCount (hash below), identical on every client.
+* Never touches npc.Position, Velocity, GridCollisionClass, hitboxes, damage or AI state.
+* Recolouring and sounds are purely visual/audio.
+* SPAWN_SPARKS creates short-lived effect entities. They are deterministic (explicit seed, no RNG draw)
+  but they do exist in the entity list, so that single feature is not "purely" cosmetic.
+  If you ever get desyncs online, set SPAWN_SPARKS = false.
 ]]
 
 ---------------------------------------------------------------- deterministic hash
@@ -41,8 +55,7 @@ local function loadPool()
 end
 loadPool()
 
--- Strict round-robin over the channels (IsPlaying() is not reliable for custom sounds).
--- Audio-only counter: it never influences gameplay, so it is safe for rollback / multiplayer.
+-- Strict round-robin (IsPlaying() is unreliable for custom sounds). Audio-only counter.
 local nextChannel = 0
 local function playVoice(pitch)
 	if #POOL == 0 then loadPool() end
@@ -57,9 +70,13 @@ for _, name in ipairs(VANILLA_MUTE_NAMES) do
 	if type(id) == "number" and id >= 0 then MUTE_IDS[#MUTE_IDS + 1] = id end
 end
 
+local SPLATTER_ID = SoundEffect.SOUND_SPLATTER
+local CLINK_ID = SoundEffect.SOUND_KEYPICKUP_GAUNTLET or SoundEffect.SOUND_PENNYPICKUP   -- metallic-ish vanilla sound
+local muteSplatterUntil, lastClinkFrame = -1, -1   -- audio-only
+
 -- Audio-only de-dupe so a re-simulated frame doesn't replay the same line.
 local played = {}
-local function resetAudioState() played = {} end
+local function resetAudioState() played = {} muteSplatterUntil, lastClinkFrame = -1, -1 end
 mod:AddCallback(ModCallbacks.MC_POST_NEW_ROOM, resetAudioState)
 mod:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, resetAudioState)
 
@@ -96,6 +113,73 @@ mod:AddCallback(ModCallbacks.MC_NPC_UPDATE, function(_, npc)
 	playVoice(pitch)
 end, EntityType.ENTITY_GLOBIN)
 
+---------------------------------------------------------------- gold blood (visual only)
+local BLOOD = {}
+for _, name in ipairs({ "BLOOD_PARTICLE", "BLOOD_EXPLOSION", "BLOOD_SPLAT" }) do
+	local v = EffectVariant[name]
+	if type(v) == "number" then BLOOD[v] = true end
+end
+
+local function nearGlobin(effect)
+	local sp = effect.SpawnerEntity
+	if sp and sp.Type == EntityType.ENTITY_GLOBIN and sp.Variant <= 1 then return true end
+	for _, e in ipairs(Isaac.FindInRadius(effect.Position, BLOOD_RADIUS, EntityPartition.ENEMY)) do
+		if e.Type == EntityType.ENTITY_GLOBIN and e.Variant <= 1 then return true end
+	end
+	return false
+end
+
+mod:AddCallback(ModCallbacks.MC_POST_EFFECT_INIT, function(_, effect)
+	if not RECOLOR_BLOOD or not BLOOD[effect.Variant] then return end
+	if nearGlobin(effect) then
+		effect:GetSprite().Color = GOLD_TINT
+		effect:SetColor(GOLD_TINT, 300, 99, false, false)   -- tint layer too, in case the sprite colour is reset
+	end
+end)
+
+---------------------------------------------------------------- gold sparks + metallic sound
+local SPARK_VARIANT = EffectVariant.GOLD_PARTICLE or EffectVariant.COIN_PARTICLE
+
+local function spawnSparks(npc, count, speedBase)
+	if not SPAWN_SPARKS or type(SPARK_VARIANT) ~= "number" then return end
+	for i = 1, count do
+		local k = npc.FrameCount * 16 + i
+		local h  = hash(npc.InitSeed, k)
+		local h2 = hash(npc.InitSeed + 7, k)
+		local vel = Vector.FromAngle((h % 3600) / 10) * (speedBase + (h2 % 30) / 10)
+		-- Explicit seed: avoids drawing from the game's RNG (Isaac.Spawn would).
+		local fx = Game():Spawn(EntityType.ENTITY_EFFECT, SPARK_VARIANT, npc.Position, vel, npc, 0, h + 1)
+		if fx then fx.PositionOffset = Vector(0, -12) end
+	end
+end
+
+local function goreSoundSwap()
+	if not REPLACE_GORE_SOUND then return end
+	local now = Game():GetFrameCount()
+	muteSplatterUntil = now + 3
+	if CLINK_ID and lastClinkFrame ~= now then
+		lastClinkFrame = now
+		sfx:Play(CLINK_ID, CLINK_VOLUME, 0, false, 1.3)
+	end
+end
+
+-- Hit: damage is never modified (callback returns nil).
+mod:AddCallback(ModCallbacks.MC_ENTITY_TAKE_DMG, function(_, entity, amount)
+	local npc = entity:ToNPC()
+	if not npc or not isKey(npc) then return nil end
+	spawnSparks(npc, HIT_SPARKS, 2)
+	if npc.HitPoints - amount <= 0 then goreSoundSwap() end   -- collapse / death hit
+	return nil
+end, EntityType.ENTITY_GLOBIN)
+
+-- Death
+mod:AddCallback(ModCallbacks.MC_POST_ENTITY_KILL, function(_, entity)
+	local npc = entity:ToNPC()
+	if not npc or not isKey(npc) then return end
+	spawnSparks(npc, DEATH_SPARKS, 3)
+	goreSoundSwap()
+end, EntityType.ENTITY_GLOBIN)
+
 ---------------------------------------------------------------- levitation (visual only) + vanilla mute
 mod:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
 	local now = Game():GetFrameCount()
@@ -115,13 +199,17 @@ mod:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
 		end
 	end
 
+	-- Brief gore-sound swap window (set when a Globin collapses/dies), so other enemies' splatters
+	-- are only affected for those few frames.
+	if REPLACE_GORE_SOUND and SPLATTER_ID and now <= muteSplatterUntil and sfx:IsPlaying(SPLATTER_ID) then
+		sfx:Stop(SPLATTER_ID)
+	end
+
 	if not anyKey then return end
 
-	-- Mute: runs for every Globin in the room regardless of its state.
 	if MUTE_VANILLA then
 		for _, id in ipairs(MUTE_IDS) do
 			if sfx:IsPlaying(id) then sfx:Stop(id) end
 		end
 	end
-
 end)
