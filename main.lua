@@ -17,8 +17,12 @@ local VANILLA_MUTE_NAMES = { "SOUND_ZOMBIE_WALKER_KID" }
 local RECOLOR_BLOOD    = true   -- tint Globin blood particles / splats gold (sprite colour only)
 local SPAWN_SPARKS     = true   -- extra gold sparkles on hit / death (spawns effect entities, see notes)
 local REPLACE_GORE_SOUND = true -- mute SOUND_SPLATTER briefly when a Globin collapses/dies + metallic clink
-local BLOOD_RADIUS     = 35     -- a Globin this close to a new blood effect counts as its source
+local BLOOD_RADIUS     = 35     -- a living Globin this close to a new blood effect counts as its source
+local DEATH_RADIUS     = 80     -- blood this close to where a Globin collapsed/died is tinted...
+local DEATH_WINDOW     = 5      -- ...for this many frames afterwards, even though the Globin entity is gone
 local GOLD_TINT        = Color(1.0, 0.85, 0.15, 1.0, 0.35, 0.25, 0.0)
+local SET_SPLAT_COLOR  = true   -- set npc.SplatColor so the Globin's own blood/decals are gold
+local REMOVE_WALK_DECALS = true -- fallback: delete red floor splats/drops left while walking (set false if SplatColor already fixed it)
 local HIT_SPARKS       = 2
 local DEATH_SPARKS     = 10
 local CLINK_VOLUME     = 0.5
@@ -92,12 +96,24 @@ local function isActive(npc)
 	return a == "WalkHori" or a == "WalkVert"
 end
 
+-- Gold blood colour straight on the NPC (guarded: the field might be read-only/missing in some builds).
+local function setSplat(npc)
+	if not SET_SPLAT_COLOR then return end
+	pcall(function() npc.SplatColor = GOLD_TINT end)
+end
+
+mod:AddCallback(ModCallbacks.MC_POST_NPC_INIT, function(_, npc)
+	if isKey(npc) then setSplat(npc) end
+end, EntityType.ENTITY_GLOBIN)
+
 ---------------------------------------------------------------- voice schedule (stateless)
 local SLOT   = MAX_INTERVAL
 local SPREAD = MAX_INTERVAL - MIN_INTERVAL
 
 mod:AddCallback(ModCallbacks.MC_NPC_UPDATE, function(_, npc)
-	if not isKey(npc) or not isActive(npc) then return end
+	if not isKey(npc) then return end
+	setSplat(npc)
+	if not isActive(npc) then return end
 
 	local t = npc.FrameCount
 	local slot = math.floor(t / SLOT)
@@ -114,32 +130,104 @@ mod:AddCallback(ModCallbacks.MC_NPC_UPDATE, function(_, npc)
 end, EntityType.ENTITY_GLOBIN)
 
 ---------------------------------------------------------------- gold blood (visual only)
+local SPARK_VARIANT = EffectVariant.GOLD_PARTICLE or EffectVariant.COIN_PARTICLE
+
 local BLOOD = {}
-for _, name in ipairs({ "BLOOD_PARTICLE", "BLOOD_EXPLOSION", "BLOOD_SPLAT" }) do
+for _, name in ipairs({ "BLOOD_PARTICLE", "BLOOD_EXPLOSION", "BLOOD_SPLAT", "BLOOD_DROP", "CREEP_RED" }) do
 	local v = EffectVariant[name]
 	if type(v) == "number" then BLOOD[v] = true end
 end
 
-local function nearGlobin(effect)
+-- Where / when a Globin last collapsed or died (visual bookkeeping only, never affects gameplay).
+local lastDeathPos, lastDeathFrame = Vector(0, 0), -1000
+
+local function resetDeath() lastDeathFrame = -1000 end
+mod:AddCallback(ModCallbacks.MC_POST_NEW_ROOM, resetDeath)
+mod:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, resetDeath)
+
+local function tint(effect)
+	effect:GetSprite().Color = GOLD_TINT
+	effect:SetColor(GOLD_TINT, 300, 99, false, false)   -- tint layer too, in case the sprite colour is reset
+end
+
+local function nearDeath(pos)
+	return Game():GetFrameCount() - lastDeathFrame <= DEATH_WINDOW
+		and (pos - lastDeathPos):Length() <= DEATH_RADIUS
+end
+
+local function fromGlobin(effect)
+	if effect.SpawnerType == EntityType.ENTITY_GLOBIN and effect.SpawnerVariant <= 1 then return true end
 	local sp = effect.SpawnerEntity
 	if sp and sp.Type == EntityType.ENTITY_GLOBIN and sp.Variant <= 1 then return true end
+	if nearDeath(effect.Position) then return true end          -- Globin already dead/removed
 	for _, e in ipairs(Isaac.FindInRadius(effect.Position, BLOOD_RADIUS, EntityPartition.ENEMY)) do
 		if e.Type == EntityType.ENTITY_GLOBIN and e.Variant <= 1 then return true end
 	end
 	return false
 end
 
+-- Where / when a Globin was last hit (visual bookkeeping): hit splashes stay gold instead of being removed.
+local lastHitPos, lastHitFrame = Vector(0, 0), -1000
+local function recordHit(npc)
+	lastHitPos = Vector(npc.Position.X, npc.Position.Y)
+	lastHitFrame = Game():GetFrameCount()
+end
+local function nearHit(pos)
+	return Game():GetFrameCount() - lastHitFrame <= 3 and (pos - lastHitPos):Length() <= 60
+end
+
+local FLOOR_DECAL = {}
+for _, name in ipairs({ "BLOOD_SPLAT", "BLOOD_DROP" }) do
+	local v = EffectVariant[name]
+	if type(v) == "number" then FLOOR_DECAL[v] = true end
+end
+
+local function nearActiveGlobin(effect)
+	if effect.SpawnerType == EntityType.ENTITY_GLOBIN and effect.SpawnerVariant <= 1 then return true end
+	for _, e in ipairs(Isaac.FindInRadius(effect.Position, BLOOD_RADIUS, EntityPartition.ENEMY)) do
+		local npc = e:ToNPC()
+		if npc and isKey(npc) and isActive(npc) then return true end
+	end
+	return false
+end
+
+-- Frame 0: tint before the engine can bake anything into the room backdrop.
 mod:AddCallback(ModCallbacks.MC_POST_EFFECT_INIT, function(_, effect)
 	if not RECOLOR_BLOOD or not BLOOD[effect.Variant] then return end
-	if nearGlobin(effect) then
-		effect:GetSprite().Color = GOLD_TINT
-		effect:SetColor(GOLD_TINT, 300, 99, false, false)   -- tint layer too, in case the sprite colour is reset
+
+	-- Fallback: floor splats/drops dripped by a walking Globin (not hits, not the death burst) are removed.
+	if REMOVE_WALK_DECALS and FLOOR_DECAL[effect.Variant]
+		and not nearDeath(effect.Position) and not nearHit(effect.Position)
+		and nearActiveGlobin(effect) then
+		effect.Visible = false
+		if SPAWN_SPARKS and type(SPARK_VARIANT) == "number" then
+			local h = hash(effect.InitSeed, effect.FrameCount + 1)
+			local vel = Vector.FromAngle((h % 3600) / 10) * 0.8   -- tiny deterministic gold glint instead
+			Game():Spawn(EntityType.ENTITY_EFFECT, SPARK_VARIANT, effect.Position, vel, nil, 0, h + 1)
+		end
+		effect:Remove()
+		return
 	end
+
+	if fromGlobin(effect) then tint(effect) end
 end)
 
----------------------------------------------------------------- gold sparks + metallic sound
-local SPARK_VARIANT = EffectVariant.GOLD_PARTICLE or EffectVariant.COIN_PARTICLE
+-- Blood that spawned before the death was recorded (same frame) or shortly after.
+local function sweepDeathBlood()
+	for _, e in ipairs(Isaac.FindByType(EntityType.ENTITY_EFFECT)) do
+		if BLOOD[e.Variant] and e.FrameCount <= DEATH_WINDOW + 1 and nearDeath(e.Position) then
+			tint(e:ToEffect())
+		end
+	end
+end
 
+local function recordDeath(npc)
+	lastDeathPos = Vector(npc.Position.X, npc.Position.Y)
+	lastDeathFrame = Game():GetFrameCount()
+	if RECOLOR_BLOOD then sweepDeathBlood() end
+end
+
+---------------------------------------------------------------- gold sparks + metallic sound
 local function spawnSparks(npc, count, speedBase)
 	if not SPAWN_SPARKS or type(SPARK_VARIANT) ~= "number" then return end
 	for i = 1, count do
@@ -167,8 +255,12 @@ end
 mod:AddCallback(ModCallbacks.MC_ENTITY_TAKE_DMG, function(_, entity, amount)
 	local npc = entity:ToNPC()
 	if not npc or not isKey(npc) then return nil end
+	recordHit(npc)
 	spawnSparks(npc, HIT_SPARKS, 2)
-	if npc.HitPoints - amount <= 0 then goreSoundSwap() end   -- collapse / death hit
+	if npc.HitPoints - amount <= 0 then              -- collapse / death hit
+		recordDeath(npc)
+		goreSoundSwap()
+	end
 	return nil
 end, EntityType.ENTITY_GLOBIN)
 
@@ -176,14 +268,22 @@ end, EntityType.ENTITY_GLOBIN)
 mod:AddCallback(ModCallbacks.MC_POST_ENTITY_KILL, function(_, entity)
 	local npc = entity:ToNPC()
 	if not npc or not isKey(npc) then return end
+	recordDeath(npc)
 	spawnSparks(npc, DEATH_SPARKS, 3)
 	goreSoundSwap()
+end, EntityType.ENTITY_GLOBIN)
+
+-- Some versions only fire this one on the final death; harmless duplicate otherwise.
+mod:AddCallback(ModCallbacks.MC_POST_NPC_DEATH, function(_, npc)
+	if isKey(npc) then recordDeath(npc) end
 end, EntityType.ENTITY_GLOBIN)
 
 ---------------------------------------------------------------- levitation (visual only) + vanilla mute
 mod:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
 	local now = Game():GetFrameCount()
 	local anyKey = false
+
+	if RECOLOR_BLOOD and now - lastDeathFrame <= DEATH_WINDOW then sweepDeathBlood() end
 
 	for _, e in ipairs(Isaac.FindByType(EntityType.ENTITY_GLOBIN)) do
 		local npc = e:ToNPC()
