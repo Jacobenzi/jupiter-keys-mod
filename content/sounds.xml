@@ -1,0 +1,10 @@
+<sounds root="sfx/">
+	<sound name="JupiterKeyVoice1"><sample weight="1" path="jupiter_key_1.wav" /></sound>
+	<sound name="JupiterKeyVoice2"><sample weight="1" path="jupiter_key_2.wav" /></sound>
+	<sound name="JupiterKeyVoice3"><sample weight="1" path="jupiter_key_3.wav" /></sound>
+	<sound name="JupiterKeyVoice4"><sample weight="1" path="jupiter_key_4.wav" /></sound>
+	<sound name="JupiterKeyVoice5"><sample weight="1" path="jupiter_key_5.wav" /></sound>
+	<sound name="JupiterKeyVoice6"><sample weight="1" path="jupiter_key_6.wav" /></sound>
+	<sound name="JupiterKeyVoice7"><sample weight="1" path="jupiter_key_7.wav" /></sound>
+	<sound name="JupiterKeyVoice8"><sample weight="1" path="jupiter_key_8.wav" /></sound>
+</sounds>
