@@ -7,4 +7,5 @@
 	<sound name="JupiterKeyVoice6"><sample weight="1" path="jupiter_key_6.wav" /></sound>
 	<sound name="JupiterKeyVoice7"><sample weight="1" path="jupiter_key_7.wav" /></sound>
 	<sound name="JupiterKeyVoice8"><sample weight="1" path="jupiter_key_8.wav" /></sound>
+	<sound name="JupiterKeys_HelpChasing"><sample weight="1" path="help_keys_chasing.wav" /></sound>
 </sounds>

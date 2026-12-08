@@ -4,9 +4,6 @@
     <directory>jupiter_keys_mod</directory>
     <id>3852860782</id>
     <description>Globin and Gazing Globin reskinned as the golden keys from Jupiter Incident.</description>
-    <version>1.2</version>
+    <version>1.5</version>
     <visibility>Public</visibility>
-    <tag id="Enemies"/>
-    <tag id="Graphics"/>
-    <tag id="Sound Effects"/>
 </metadata>
