@@ -10,6 +10,9 @@ local ROOM_CHECK_FRAMES = 5 -- frames after entering a room during which we look
 local VOICE_COUNT  = 8      -- JupiterKeyVoice1..8 = 8 separate files in resources/sfx/
 local MIN_INTERVAL = 180    -- frames between voice lines of ONE key (30 = 1 s)
 local MAX_INTERVAL = 300
+local SPAWN_VOICE  = true   -- play one key voice line immediately when any Globin spawns
+local SPAWN_VOICE_COOLDOWN = 18        -- frames: Globins spawning together share one line
+local SPAWN_VOICE_ON_ROOM_LOAD = true  -- also when entering a room (false = leave that to the HELP line)
 local MUTE_VANILLA = true
 local HOVER_HEIGHT = 10
 local HOVER_BOB    = 2.5
@@ -17,7 +20,7 @@ local VANILLA_MUTE_NAMES = { "SOUND_ZOMBIE_WALKER_KID" }
 
 -- Blood / sparks
 local RECOLOR_BLOOD    = true   -- tint blood particles / splats (sprite colour only)
-local SPAWN_SPARKS     = false  -- extra sparkles on hit / death (spawns effect entities: keep OFF for online play)
+local SPAWN_SPARKS     = true  -- extra sparkles on hit / death (spawns effect entities: keep OFF for online play)
 local REPLACE_GORE_SOUND = true -- mute SOUND_SPLATTER briefly when a Globin collapses/dies + metallic clink
 local BLOOD_RADIUS     = 35     -- a living Globin this close to a new blood effect counts as its source
 local DEATH_RADIUS     = 80     -- blood this close to where a Globin collapsed/died is tinted...
@@ -193,11 +196,34 @@ mod:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function()
 	helpPlayedInRoom, roomCheckUntil = false, -1
 end)
 
+---------------------------------------------------------------- spawn voice (audio only, deterministic)
+-- Channel and pitch come from npc.InitSeed and the game frame, so they are identical on every client.
+local lastSpawnVoiceFrame = -1000
+mod:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function() lastSpawnVoiceFrame = -1000 end)
+
+local function playSpawnVoice(npc)
+	if not SPAWN_VOICE then return end
+	local now = Game():GetFrameCount()
+	if now < lastSpawnVoiceFrame then lastSpawnVoiceFrame = -1000 end   -- frame counter went back (new run / rollback)
+	if now - lastSpawnVoiceFrame < SPAWN_VOICE_COOLDOWN then return end  -- a batch plays once
+	if not SPAWN_VOICE_ON_ROOM_LOAD and roomFrame(Game():GetRoom()) == 0 then return end
+	local key = "spawn:" .. npc.InitSeed                               -- de-dupe for re-simulated frames
+	if played[key] then return end
+	if #POOL == 0 then loadPool() end
+	if #POOL == 0 then return end
+	played[key] = true
+	lastSpawnVoiceFrame = now
+	nextChannel = hash(npc.InitSeed, now) % #POOL + 1
+	local pitch = PITCH_MIN + (hash(npc.InitSeed, 4242) % 1001) / 1000 * (PITCH_MAX - PITCH_MIN)
+	sfx:Play(POOL[nextChannel], VOLUME, 0, false, pitch)
+end
+
 ---------------------------------------------------------------- init (per entity)
 mod:AddCallback(ModCallbacks.MC_POST_NPC_INIT, function(_, npc)
 	if not isKey(npc) then return end
 	setSplat(npc)
 	applySkin(npc)
+	playSpawnVoice(npc)
 
 	-- Spawned later during combat (entities created while the room loads have room frame 0)
 	if not helpPlayedInRoom then
